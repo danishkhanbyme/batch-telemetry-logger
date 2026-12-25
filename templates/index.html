@@ -1,0 +1,174 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font-family: Arial, sans-serif; background: #141a23; color: #e6edf3; margin: 20px; }
+    .top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    select, button { padding: 6px 10px; border-radius: 6px; border: 1px solid #30363d; background: #21262d; color: #e6edf3; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; background: #1b222c; }
+    th, td { padding: 8px 10px; border-bottom: 1px solid #2d3643; text-align: left; font-size: 13px; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: bold; }
+    .ok { background: #1f6feb33; color: #58a6ff; }
+    .err { background: #f8514933; color: #ff7b72; }
+    .cards { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .card { background: #1b222c; border: 1px solid #2d3643; border-radius: 8px; padding: 10px 14px; }
+    .card .label { font-size: 12px; color: #8b949e; }
+    .card .val { font-size: 20px; font-weight: bold; margin-top: 4px; }
+    .card.ok .val { color: #58a6ff; }
+    .card.err .val { color: #ff7b72; }
+  </style>
+   </head>
+   <body>
+  <div class="top">
+    <div>
+      <h2>Batch Telemetry Logger</h2>
+      <p id="status">Loading... <span id="faultCount"></span></p>
+    </div>
+    <div class="controls">
+<input id="search" type="text" placeholder="Search line / fault..." style="padding:6px 10px; border-radius:6px; border:1px solid #30363d; background:#0d1117; color:#e6edf3; width:160px;" />
+      <select id="filter">
+        <option value="ALL">All Status</option>
+        <option value="RUNNING">RUNNING</option>
+        <option value="FAULT">FAULT</option>
+        <option value="UNACKED">Unacked Faults</option>
+      </select>
+      <button id="refresh">Refresh</button>
+<a href="/export.csv" style="text-decoration:none;">
+  <button type="button">Export CSV</button>
+</a>
+<button id="ackAll" type="button">Ack All</button>
+<button id="soundToggle" type="button">Sound: OFF</button>
+    </div>
+  </div>
+
+  <table>
+<div class="cards">
+  <div class="card"><div class="label">Total Logs</div><div class="val" id="kpiTotal">0</div></div>
+  <div class="card ok"><div class="label">Running</div><div class="val" id="kpiRunning">0</div></div>
+  <div class="card"><div class="label">Total Faults</div><div class="val" id="kpiFaults">0</div></div>
+  <div class="card err"><div class="label">Active (Unacked)</div><div class="val" id="kpiUnacked">0</div></div>
+</div>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Line</th>
+        <th>Items</th>
+        <th>Status</th>
+        <th>Fault</th>
+        <th>Acked</th>
+        <th>Timestamp</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <script>
+    let latestRows = [];
+let soundOn = false;
+let prevUnacked = 0;
+
+function playBeep() {
+  if (!soundOn) return;
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = "sine";
+  osc.frequency.value = 880;
+  gain.gain.value = 0.12;
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start();
+  setTimeout(() => { osc.stop(); ctx.close(); }, 180);
+}
+
+    function render() {
+      const mode = document.getElementById("filter").value;
+      const unackedFaults = latestRows.filter(r => r.status === "FAULT" && !r.acked);
+       const runningCount = latestRows.filter(r => r.status === "RUNNING").length;
+const faultCount = latestRows.filter(r => r.status === "FAULT").length;
+document.getElementById("kpiTotal").textContent = latestRows.length;
+document.getElementById("kpiRunning").textContent = runningCount;
+document.getElementById("kpiFaults").textContent = faultCount;
+document.getElementById("kpiUnacked").textContent = unackedFaults.length;
+if (unackedFaults.length > prevUnacked) playBeep();
+prevUnacked = unackedFaults.length;
+document.getElementById("ackAll").disabled = unackedFaults.length === 0;
+
+
+      const faultEl = document.getElementById("faultCount");
+      if (faultEl) faultEl.textContent = `| Active Faults: ${unackedFaults.length}`;
+
+      let filtered = latestRows;
+      if (mode === "UNACKED") {
+        filtered = unackedFaults;
+      } else if (mode !== "ALL") {
+        filtered = latestRows.filter(r => r.status === mode);
+      }
+const q = document.getElementById("search").value.trim().toLowerCase();
+if (q) {
+  filtered = filtered.filter(r =>
+    (r.line_id || "").toLowerCase().includes(q) ||
+    (r.fault_code || "").toLowerCase().includes(q)
+  );
+}
+
+      const tbody = document.getElementById("rows");
+    if (filtered.length === 0) {
+  tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color:#8b949e; padding:24px;">No matching records found.</td></tr>`;
+  return;
+}
+      tbody.innerHTML = filtered.map(r => {
+        const isFault = r.status === "FAULT";
+        const badgeClass = isFault ? "badge err" : "badge ok";
+        const ackCell = r.acked
+          ? "Yes"
+          : (isFault ? `<button onclick="ackRow(${r.id})">Ack</button>` : "-");
+
+        return `<tr>
+          <td>${r.id}</td>
+          <td>${r.line_id ?? ""}</td>
+          <td>${r.item_count ?? ""}</td>
+          <td><span class="${badgeClass}">${r.status ?? ""}</span></td>
+          <td>${r.fault_code || "-"}</td>
+          <td>${ackCell}</td>
+          <td>${r.created_at ?? ""}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    async function ackRow(id) {
+      const res = await fetch(`/api/ack/${id}`, { method: "POST" });
+      if (res.ok) loadLogs();
+    }
+
+    async function loadLogs() {
+      try {
+        const res = await fetch("/api/logs");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        latestRows = await res.json();
+        document.getElementById("status").innerHTML =
+          `Connected (/api/logs) - ${latestRows.length} rows <span id="faultCount"></span>`;
+        render();
+      } catch (err) {
+        document.getElementById("status").textContent = "Error: " + err.message;
+      }
+    }
+
+    document.getElementById("filter").addEventListener("change", render);
+    document.getElementById("refresh").addEventListener("click", loadLogs);
+document.getElementById("ackAll").addEventListener("click", async () => {
+  await fetch("/api/ack_all", { method: "POST" });
+  loadLogs();
+});
+document.getElementById("soundToggle").addEventListener("click", (e) => {
+      soundOn = !soundOn;
+      e.target.textContent = soundOn ? "Sound: ON" : "Sound: OFF";
+      if (soundOn) playBeep();
+    });
+    loadLogs();
+    setInterval(loadLogs, 2000);
+  </script>
+</body>
+</html>
