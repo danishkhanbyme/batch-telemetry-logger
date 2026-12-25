@@ -2,10 +2,12 @@
 <html>
 <head>
   <meta charset="utf-8">
+  <title>Batch Telemetry Logger</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <style>
     body { font-family: Arial, sans-serif; background: #141a23; color: #e6edf3; margin: 20px; }
     .top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
-    .controls { display: flex; gap: 8px; align-items: center; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     select, button { padding: 6px 10px; border-radius: 6px; border: 1px solid #30363d; background: #21262d; color: #e6edf3; cursor: pointer; }
     table { width: 100%; border-collapse: collapse; background: #1b222c; }
     th, td { padding: 8px 10px; border-bottom: 1px solid #2d3643; text-align: left; font-size: 13px; }
@@ -18,16 +20,21 @@
     .card .val { font-size: 20px; font-weight: bold; margin-top: 4px; }
     .card.ok .val { color: #58a6ff; }
     .card.err .val { color: #ff7b72; }
+    .charts { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; margin-bottom: 14px; }
+    .chart-card { background: #1b222c; border: 1px solid #2d3643; border-radius: 8px; padding: 12px 14px; }
+    .chart-card .label { font-size: 12px; color: #8b949e; margin-bottom: 8px; font-weight: bold; }
+    .chart-wrap { position: relative; height: 220px; }
+    @media (max-width: 900px) { .charts { grid-template-columns: 1fr; } }
   </style>
-   </head>
-   <body>
+</head>
+<body>
   <div class="top">
     <div>
       <h2>Batch Telemetry Logger</h2>
       <p id="status">Loading... <span id="faultCount"></span></p>
     </div>
     <div class="controls">
-<input id="search" type="text" placeholder="Search line / fault..." style="padding:6px 10px; border-radius:6px; border:1px solid #30363d; background:#0d1117; color:#e6edf3; width:160px;" />
+      <input id="search" type="text" placeholder="Search line / fault..." style="padding:6px 10px; border-radius:6px; border:1px solid #30363d; background:#0d1117; color:#e6edf3; width:160px;" />
       <select id="filter">
         <option value="ALL">All Status</option>
         <option value="RUNNING">RUNNING</option>
@@ -35,21 +42,31 @@
         <option value="UNACKED">Unacked Faults</option>
       </select>
       <button id="refresh">Refresh</button>
-<a href="/export.csv" style="text-decoration:none;">
-  <button type="button">Export CSV</button>
-</a>
-<button id="ackAll" type="button">Ack All</button>
-<button id="soundToggle" type="button">Sound: OFF</button>
+      <a href="/export.csv" style="text-decoration:none;"><button type="button">Export CSV</button></a>
+      <button id="ackAll" type="button">Ack All</button>
+      <button id="soundToggle" type="button">Sound: OFF</button>
+    </div>
+  </div>
+
+  <div class="cards">
+    <div class="card"><div class="label">Total Logs</div><div class="val" id="kpiTotal">0</div></div>
+    <div class="card ok"><div class="label">Running</div><div class="val" id="kpiRunning">0</div></div>
+    <div class="card"><div class="label">Total Faults</div><div class="val" id="kpiFaults">0</div></div>
+    <div class="card err"><div class="label">Active (Unacked)</div><div class="val" id="kpiUnacked">0</div></div>
+  </div>
+
+  <div class="charts">
+    <div class="chart-card">
+      <div class="label">Production Trend (Last 30 Logs) - Red dots = FAULT</div>
+      <div class="chart-wrap"><canvas id="trendChart"></canvas></div>
+    </div>
+    <div class="chart-card">
+      <div class="label">Fault Code Breakdown</div>
+      <div class="chart-wrap"><canvas id="faultChart"></canvas></div>
     </div>
   </div>
 
   <table>
-<div class="cards">
-  <div class="card"><div class="label">Total Logs</div><div class="val" id="kpiTotal">0</div></div>
-  <div class="card ok"><div class="label">Running</div><div class="val" id="kpiRunning">0</div></div>
-  <div class="card"><div class="label">Total Faults</div><div class="val" id="kpiFaults">0</div></div>
-  <div class="card err"><div class="label">Active (Unacked)</div><div class="val" id="kpiUnacked">0</div></div>
-</div>
     <thead>
       <tr>
         <th>ID</th>
@@ -66,80 +83,207 @@
 
   <script>
     let latestRows = [];
-let soundOn = false;
-let prevUnacked = 0;
+    let soundOn = false;
+    let prevUnacked = 0;
+    let trendChart = null;
+    let faultChart = null;
+    let trendRowsRef = [];
 
-function playBeep() {
-  if (!soundOn) return;
-  const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.type = "sine";
-  osc.frequency.value = 880;
-  gain.gain.value = 0.12;
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  osc.start();
-  setTimeout(() => { osc.stop(); ctx.close(); }, 180);
-}
+    function playBeep() {
+      if (!soundOn) return;
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = 880;
+      gain.gain.value = 0.12;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      setTimeout(function() { osc.stop(); ctx.close(); }, 180);
+    }
+
+    function shortTime(ts, id) {
+      if (!ts) return "#" + id;
+      const m = String(ts).match(/\d{2}:\d{2}:\d{2}/);
+      return m ? m[0] : String(ts).slice(-8);
+    }
+
+    function updateCharts(rows) {
+      if (typeof Chart === "undefined") return;
+
+      const recent = rows.slice().sort(function(a, b) {
+        return (a.id || 0) - (b.id || 0);
+      }).slice(-30);
+      trendRowsRef = recent;
+
+      const labels = recent.map(function(r) { return shortTime(r.created_at, r.id); });
+      const items = recent.map(function(r) { return Number(r.item_count) || 0; });
+      const pointColors = recent.map(function(r) { return r.status === "FAULT" ? "#ff7b72" : "#58a6ff"; });
+      const pointSizes = recent.map(function(r) { return r.status === "FAULT" ? 5 : 3; });
+
+      if (!trendChart) {
+        trendChart = new Chart(document.getElementById("trendChart"), {
+          type: "line",
+          data: {
+            labels: labels,
+            datasets: [{
+              label: "Items",
+              data: items,
+              borderColor: "#58a6ff",
+              backgroundColor: "rgba(88, 166, 255, 0.15)",
+              fill: true,
+              tension: 0.25,
+              borderWidth: 2,
+              pointBackgroundColor: pointColors,
+              pointBorderColor: pointColors,
+              pointRadius: pointSizes
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+            plugins: {
+              legend: { display: false },
+              tooltip: {
+                callbacks: {
+                  afterLabel: function(ctx) {
+                    const r = trendRowsRef[ctx.dataIndex];
+                    if (!r) return "";
+                    if (r.status === "FAULT") {
+                      return "Status: FAULT (" + (r.fault_code || "UNKNOWN") + ")";
+                    }
+                    return "Status: " + (r.status || "-");
+                  }
+                }
+              }
+            },
+            scales: {
+              x: { ticks: { color: "#8b949e", maxTicksLimit: 8 }, grid: { color: "#2d3643" } },
+              y: { beginAtZero: true, ticks: { color: "#8b949e", precision: 0 }, grid: { color: "#2d3643" } }
+            }
+          }
+        });
+      } else {
+        trendChart.data.labels = labels;
+        const ds = trendChart.data.datasets[0];
+        ds.data = items;
+        ds.pointBackgroundColor = pointColors;
+        ds.pointBorderColor = pointColors;
+        ds.pointRadius = pointSizes;
+        trendChart.update("none");
+      }
+
+      const faultMap = {};
+      rows.forEach(function(r) {
+        if (r.status === "FAULT") {
+          const code = r.fault_code || "UNKNOWN";
+          faultMap[code] = (faultMap[code] || 0) + 1;
+        }
+      });
+      const faultEntries = Object.entries(faultMap).sort(function(a, b) { return b[1] - a[1]; });
+      const fLabels = faultEntries.length ? faultEntries.map(function(e) { return e[0]; }) : ["No Faults"];
+      const fCounts = faultEntries.length ? faultEntries.map(function(e) { return e[1]; }) : [0];
+      const fBg = faultEntries.length ? "rgba(248, 81, 73, 0.55)" : "#30363d";
+      const fBorder = faultEntries.length ? "#ff7b72" : "#30363d";
+
+      if (!faultChart) {
+        faultChart = new Chart(document.getElementById("faultChart"), {
+          type: "bar",
+          data: {
+            labels: fLabels,
+            datasets: [{
+              label: "Count",
+              data: fCounts,
+              backgroundColor: fBg,
+              borderColor: fBorder,
+              borderWidth: 1,
+              borderRadius: 4
+            }]
+          },
+          options: {
+            indexAxis: "y",
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+            plugins: { legend: { display: false } },
+            scales: {
+              x: { beginAtZero: true, ticks: { color: "#8b949e", precision: 0 }, grid: { color: "#2d3643" } },
+              y: { ticks: { color: "#e6edf3" }, grid: { display: false } }
+            }
+          }
+        });
+      } else {
+        faultChart.data.labels = fLabels;
+        const fds = faultChart.data.datasets[0];
+        fds.data = fCounts;
+        fds.backgroundColor = fBg;
+        fds.borderColor = fBorder;
+        faultChart.update("none");
+      }
+    }
 
     function render() {
       const mode = document.getElementById("filter").value;
-      const unackedFaults = latestRows.filter(r => r.status === "FAULT" && !r.acked);
-       const runningCount = latestRows.filter(r => r.status === "RUNNING").length;
-const faultCount = latestRows.filter(r => r.status === "FAULT").length;
-document.getElementById("kpiTotal").textContent = latestRows.length;
-document.getElementById("kpiRunning").textContent = runningCount;
-document.getElementById("kpiFaults").textContent = faultCount;
-document.getElementById("kpiUnacked").textContent = unackedFaults.length;
-if (unackedFaults.length > prevUnacked) playBeep();
-prevUnacked = unackedFaults.length;
-document.getElementById("ackAll").disabled = unackedFaults.length === 0;
+      const unackedFaults = latestRows.filter(function(r) { return r.status === "FAULT" && !r.acked; });
+      const runningCount = latestRows.filter(function(r) { return r.status === "RUNNING"; }).length;
+      const faultCount = latestRows.filter(function(r) { return r.status === "FAULT"; }).length;
 
+      document.getElementById("kpiTotal").textContent = latestRows.length;
+      document.getElementById("kpiRunning").textContent = runningCount;
+      document.getElementById("kpiFaults").textContent = faultCount;
+      document.getElementById("kpiUnacked").textContent = unackedFaults.length;
+
+      if (unackedFaults.length > prevUnacked) playBeep();
+      prevUnacked = unackedFaults.length;
+      document.getElementById("ackAll").disabled = unackedFaults.length === 0;
 
       const faultEl = document.getElementById("faultCount");
-      if (faultEl) faultEl.textContent = `| Active Faults: ${unackedFaults.length}`;
+      if (faultEl) faultEl.textContent = "| Active Faults: " + unackedFaults.length;
 
       let filtered = latestRows;
       if (mode === "UNACKED") {
         filtered = unackedFaults;
       } else if (mode !== "ALL") {
-        filtered = latestRows.filter(r => r.status === mode);
+        filtered = latestRows.filter(function(r) { return r.status === mode; });
       }
-const q = document.getElementById("search").value.trim().toLowerCase();
-if (q) {
-  filtered = filtered.filter(r =>
-    (r.line_id || "").toLowerCase().includes(q) ||
-    (r.fault_code || "").toLowerCase().includes(q)
-  );
-}
+
+      const q = document.getElementById("search").value.trim().toLowerCase();
+      if (q) {
+        filtered = filtered.filter(function(r) {
+          return (r.line_id || "").toLowerCase().includes(q) ||
+            (r.fault_code || "").toLowerCase().includes(q);
+        });
+      }
 
       const tbody = document.getElementById("rows");
-    if (filtered.length === 0) {
-  tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color:#8b949e; padding:24px;">No matching records found.</td></tr>`;
-  return;
-}
-      tbody.innerHTML = filtered.map(r => {
+      if (filtered.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:#8b949e; padding:24px;">No matching records found.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(function(r) {
         const isFault = r.status === "FAULT";
         const badgeClass = isFault ? "badge err" : "badge ok";
         const ackCell = r.acked
           ? "Yes"
-          : (isFault ? `<button onclick="ackRow(${r.id})">Ack</button>` : "-");
+          : (isFault ? '<button onclick="ackRow(' + r.id + ')">Ack</button>' : "-");
 
-        return `<tr>
-          <td>${r.id}</td>
-          <td>${r.line_id ?? ""}</td>
-          <td>${r.item_count ?? ""}</td>
-          <td><span class="${badgeClass}">${r.status ?? ""}</span></td>
-          <td>${r.fault_code || "-"}</td>
-          <td>${ackCell}</td>
-          <td>${r.created_at ?? ""}</td>
-        </tr>`;
+        return '<tr>' +
+          '<td>' + (r.id == null ? "" : r.id) + '</td>' +
+          '<td>' + (r.line_id == null ? "" : r.line_id) + '</td>' +
+          '<td>' + (r.item_count == null ? "" : r.item_count) + '</td>' +
+          '<td><span class="' + badgeClass + '">' + (r.status == null ? "" : r.status) + '</span></td>' +
+          '<td>' + (r.fault_code || "-") + '</td>' +
+          '<td>' + ackCell + '</td>' +
+          '<td>' + (r.created_at == null ? "" : r.created_at) + '</td>' +
+        '</tr>';
       }).join("");
     }
 
     async function ackRow(id) {
-      const res = await fetch(`/api/ack/${id}`, { method: "POST" });
+      const res = await fetch("/api/ack/" + id, { method: "POST" });
       if (res.ok) loadLogs();
     }
 
@@ -149,24 +293,27 @@ if (q) {
         if (!res.ok) throw new Error("HTTP " + res.status);
         latestRows = await res.json();
         document.getElementById("status").innerHTML =
-          `Connected (/api/logs) - ${latestRows.length} rows <span id="faultCount"></span>`;
+          'Connected (/api/logs) - ' + latestRows.length + ' rows <span id="faultCount"></span>';
         render();
+        updateCharts(latestRows);
       } catch (err) {
         document.getElementById("status").textContent = "Error: " + err.message;
       }
     }
 
+    document.getElementById("search").addEventListener("input", render);
     document.getElementById("filter").addEventListener("change", render);
     document.getElementById("refresh").addEventListener("click", loadLogs);
-document.getElementById("ackAll").addEventListener("click", async () => {
-  await fetch("/api/ack_all", { method: "POST" });
-  loadLogs();
-});
-document.getElementById("soundToggle").addEventListener("click", (e) => {
+    document.getElementById("ackAll").addEventListener("click", async function() {
+      await fetch("/api/ack_all", { method: "POST" });
+      loadLogs();
+    });
+    document.getElementById("soundToggle").addEventListener("click", function(e) {
       soundOn = !soundOn;
       e.target.textContent = soundOn ? "Sound: ON" : "Sound: OFF";
       if (soundOn) playBeep();
     });
+
     loadLogs();
     setInterval(loadLogs, 2000);
   </script>
