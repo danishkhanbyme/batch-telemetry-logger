@@ -32,4 +32,5 @@ A real-time industrial telemetry & fault monitoring dashboard built with **Flask
    ```
 3. Open `http://127.0.0.1:5000` in your browser.
 4.<img width="1352" height="681" alt="Screenshot 2026-12-25 213835" src="https://github.com/user-attachments/assets/69f7143a-c8c8-4efa-b20d-0d1090e758f8" />
+5.<img width="1867" height="843" alt="image" src="https://github.com/user-attachments/assets/dff2551e-c925-4151-bdf6-2a39cadef826" />
 
